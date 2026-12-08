@@ -10,6 +10,8 @@ import datetime
 import nbformat as nbf
 from nbformat.v4 import new_code_cell, new_output
 from jupyter_client import KernelManager
+from cellvoyager.hypothesis import AnalysisPlan
+from cellvoyager.llm import LLMConfigError, LLMRefusal, image_part, text_part
 from cellvoyager.utils import get_documentation
 
 AVAILABLE_PACKAGES = "scanpy, anndata, matplotlib, numpy, seaborn, pandas, scipy"
@@ -29,7 +31,7 @@ class IdeaExecutor:
     def __init__(
         self,
         hypothesis_generator,
-        client,
+        llm,
         model_name,
         prompt_dir,
         coding_guidelines,
@@ -47,8 +49,8 @@ class IdeaExecutor:
         use_documentation=True,
     ):
         self.hypothesis_generator = hypothesis_generator
-        self.client = client
-        self.model_name = model_name
+        self.llm = llm  # cellvoyager.llm.LLMClient used for code generation, fixes and interpretation
+        self.model_name = model_name or llm.spec.id
         self.prompt_dir = prompt_dir
         self.coding_guidelines = coding_guidelines
         self.coding_system_prompt = coding_system_prompt
@@ -61,7 +63,9 @@ class IdeaExecutor:
         self.max_iterations = max_iterations
         self.max_fix_attempts = max_fix_attempts
         self.use_self_critique = use_self_critique
-        self.use_VLM = use_VLM
+        self.use_VLM = use_VLM and llm.spec.supports_image_input
+        if use_VLM and not self.use_VLM:
+            print(f"ℹ️ {llm.spec.id} takes text only; results will be interpreted from text output, not plots")
         self.use_documentation = use_documentation
 
         # Code memory for context
@@ -133,39 +137,10 @@ class IdeaExecutor:
         max_retries = 2
         for attempt in range(max_retries + 1):
             try:
-                response = self.client.chat.completions.create(
-                    model=self.model_name,
-                    messages=[
-                        {"role": "system", "content": self.coding_system_prompt},
-                        {"role": "user", "content": prompt},
-                    ],
-                    response_format={"type": "json_object"},
-                )
-                result = response.choices[0].message.content
-
-                if result is None:
-                    print(f"⚠️ API returned None response in generate_next_step (attempt {attempt + 1})")
-                    if attempt == max_retries:
-                        raise ValueError("OpenAI API returned None response for next step after all retries")
-                    continue
-
-                try:
-                    analysis = json.loads(result)
-                except json.JSONDecodeError as e:
-                    print(f"⚠️ JSON decode error in generate_next_step (attempt {attempt + 1}): {e}")
-                    if attempt == max_retries:
-                        raise
-                    continue
-
-                if "analysis_plan" not in analysis:
-                    if attempt == max_retries:
-                        raise ValueError("Generated analysis missing 'analysis_plan' key after all retries")
-                    continue
-
-                if not isinstance(analysis["analysis_plan"], list):
-                    if attempt == max_retries:
-                        raise ValueError("Generated analysis 'analysis_plan' is not a list after all retries")
-                    continue
+                # Schema validation (keys, list type) happens in complete_structured.
+                analysis = self.llm.complete_structured(
+                    prompt, AnalysisPlan, system=self.coding_system_prompt
+                ).model_dump()
 
                 if len(analysis["analysis_plan"]) == 0:
                     if attempt == max_retries:
@@ -180,6 +155,8 @@ class IdeaExecutor:
                 print(f"✅ Valid analysis plan generated (attempt {attempt + 1}): {len(analysis['analysis_plan'])} steps")
                 break
 
+            except (LLMRefusal, LLMConfigError):
+                raise  # retrying won't help
             except Exception as e:
                 if attempt == max_retries:
                     print(f"❌ All retry attempts failed for generate_next_step_analysis")
@@ -252,14 +229,7 @@ class IdeaExecutor:
         if estimated_tokens > 50000:
             print(f"⚠️ Warning: Large fix_code prompt detected ({estimated_tokens} estimated tokens)")
 
-        response = self.client.chat.completions.create(
-            model=self.model_name,
-            messages=[
-                {"role": "system", "content": "You are a coding assistant helping to fix code."},
-                {"role": "user", "content": prompt},
-            ],
-        )
-        fixed_code = response.choices[0].message.content
+        fixed_code = self.llm.complete(prompt, system="You are a coding assistant helping to fix code.")
 
         return fixed_code
 
@@ -273,18 +243,9 @@ class IdeaExecutor:
         ```
         """
 
-        response = self.client.chat.completions.create(
-            model=self.model_name,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "You are a single-cell bioinformatics expert providing concise code descriptions.",
-                },
-                {"role": "user", "content": prompt},
-            ],
-        )
-
-        return response.choices[0].message.content.strip()
+        return self.llm.complete(
+            prompt, system="You are a single-cell bioinformatics expert providing concise code descriptions."
+        ).strip()
 
     def interpret_results(self, notebook, past_analyses, hypothesis, analysis_plan, code):
         last_cell = notebook.cells[-1]
@@ -329,51 +290,34 @@ class IdeaExecutor:
         )
 
         if self.use_VLM:
-            user_content = [{"type": "text", "text": prompt}]
+            # Plots go to the execution model itself, so it must accept image input.
+            user_content = []
             try:
                 for img in image_outputs:
                     try:
                         image_data = img["data"]
-                        if isinstance(image_data, str) and "," in image_data:
-                            image_data = image_data.split(",")[1]
-                        user_content.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:image/png;base64,{image_data}"},
-                            }
-                        )
+                        if isinstance(image_data, list):
+                            image_data = "".join(image_data)
+                        user_content.append(image_part(image_data, "image/png"))
                     except Exception as e:
                         print(f"Warning: Error processing image: {str(e)}")
                         continue
+                user_content.append(text_part(prompt))
 
-                response = self.client.chat.completions.create(
-                    model="gpt-4o",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "You are a single-cell transcriptomics expert providing feedback on Python code and analysis plan.",
-                        },
-                        {"role": "user", "content": user_content},
-                    ],
+                feedback = self.llm.complete(
+                    [{"role": "user", "content": user_content}],
+                    system="You are a single-cell transcriptomics expert providing feedback on Python code and analysis plan.",
                 )
-                feedback = response.choices[0].message.content
             finally:
                 image_outputs.clear()
                 user_content.clear()
                 import gc
                 gc.collect()
         else:
-            response = self.client.chat.completions.create(
-                model=self.model_name,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are a single-cell bioinformatics expert providing feedback on Python code and analysis plan.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
+            feedback = self.llm.complete(
+                prompt,
+                system="You are a single-cell bioinformatics expert providing feedback on Python code and analysis plan.",
             )
-            feedback = response.choices[0].message.content
 
         return feedback
 

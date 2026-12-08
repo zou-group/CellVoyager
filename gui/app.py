@@ -22,6 +22,50 @@ if _project_root not in sys.path:
 import streamlit as st
 
 import gui.common as g
+from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
+from cellvoyager.llm.spec import describe_aws_auth, ollama_host, resolve_execution_spec, resolve_research_spec
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _validate_models(model, base_url, execution_model, execution_base_url, deepresearch, research_model):
+    """Check every model role the run will use. Returns (problems, info labels)."""
+    problems, labels = [], []
+    try:
+        hyp = parse_model_spec(model, base_url or None)
+        roles = [("Hypothesis", hyp)]
+        exe = resolve_execution_spec(execution_model or None, execution_base_url or None, hyp, "claude")
+        from cellvoyager.llm.claude_code import claude_code_settings
+
+        claude_code_settings(exe)  # raises if it can't drive the agent
+        roles.append(("Execution", exe))
+        if deepresearch:
+            research = resolve_research_spec(research_model or None, hyp)
+            if research is None:
+                problems.append(
+                    "DeepResearch needs an OpenAI or Anthropic API model (set OPENAI_API_KEY or "
+                    "ANTHROPIC_API_KEY, or pick a DeepResearch model)"
+                )
+            else:
+                roles.append(("DeepResearch", research))
+    except LLMConfigError as e:
+        return [str(e)], []
+    for role, spec in roles:
+        problem = check_credentials(spec, verify=True)
+        if problem is None and spec.provider == "ollama":
+            import urllib.request
+
+            try:
+                urllib.request.urlopen(ollama_host(spec.base_url) + "/api/version", timeout=2).read()
+            except Exception:
+                problem = f"{spec.id}: Ollama server not reachable at {ollama_host(spec.base_url)}"
+        if problem:
+            problems.append(f"{role} model: {problem}")
+        else:
+            labels.append(f"{role}: {describe(spec)}")
+    if not problems and any(spec.provider == "bedrock" for _, spec in roles):
+        labels.append(f"AWS credentials: {describe_aws_auth()}")
+    return problems, labels
+
 
 ROOT = g.ROOT
 UPLOADS_DIR = g.UPLOADS_DIR
@@ -704,98 +748,107 @@ with st.sidebar:
     st.markdown("### 🔬 Advanced Options")
     st.checkbox("DeepResearch", key="home_use_deepresearch", help="Runs DeepResearch to get additional biological background")
 
-    _EXEC_MODEL_OPTIONS = [
-        "claude-sonnet-4-6",
-        "claude-opus-4-6",
-        "claude-sonnet-4-5",
-        "claude-opus-4-5",
-        "claude-haiku-4-5",
-    ]
-    _DEFAULT_EXEC_MODEL = "claude-sonnet-4-6"
-    if st.session_state.get("home_execution_model") not in _EXEC_MODEL_OPTIONS:
-        st.session_state["home_execution_model"] = _DEFAULT_EXEC_MODEL
-    st.selectbox(
-        "Execution model",
-        _EXEC_MODEL_OPTIONS,
-        index=_EXEC_MODEL_OPTIONS.index(st.session_state.get("home_execution_model", _DEFAULT_EXEC_MODEL)),
-        key="home_execution_model",
-        help="LLM to use to execute the analyses",
+    _CUSTOM = "Custom..."
+    _MODEL_FORMAT_HELP = (
+        "Format: provider/model. Providers: anthropic/, openai/, bedrock/ (a Bedrock model ID, "
+        "e.g. bedrock/us.anthropic.claude-sonnet-5-5 or bedrock/us.amazon.ergo-1.0), "
+        "ollama/ (e.g. ollama/qwen3), moonshot/, openai-compatible/ (vLLM, LM Studio, gateways)."
     )
+
+    def _model_picker(label, presets, state_key, default, help_text, widget_key):
+        """Selectbox of presets plus a Custom... text field. Stores the chosen value in state_key."""
+        options = presets + [_CUSTOM]
+        current = st.session_state.get(state_key, default)
+        if current is None:
+            current = default
+        preset_val = current if current in presets else _CUSTOM
+        choice = st.selectbox(
+            label, options, index=options.index(preset_val), key=f"_{widget_key}_preset",
+            format_func=lambda v: "Same as hypothesis model" if v == "" else v,
+            help=help_text,
+        )
+        if choice == _CUSTOM:
+            custom = st.text_input(
+                f"Custom {label.lower()}", value=current if preset_val == _CUSTOM else "",
+                key=f"_{widget_key}_custom", help=_MODEL_FORMAT_HELP,
+            )
+            st.session_state[state_key] = custom.strip() or default
+        else:
+            st.session_state[state_key] = choice
 
     _MODEL_PRESETS = [
-        "claude-sonnet-4-6",
-        "claude-opus-4-6",
-        "claude-sonnet-4-5",
-        "claude-opus-4-5",
-        "claude-haiku-4-5",
-        "gpt-5.2",
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-haiku-5-5",
+        "anthropic/claude-sonnet-4-6",
+        "bedrock/us.anthropic.claude-sonnet-5-5",
+        "bedrock/us.anthropic.claude-opus-5-5",
+        "bedrock/us.amazon.ergo-1.0",
+        "openai/gpt-6.2-astra",
         "gpt-5.3",
-        "o3-mini",
-        "o1",
-        "gpt-4o",
-        "gpt-4o-mini",
+        "gpt-5.2",
         "kimi-k2.5",
         "kimi-latest",
-        "moonshot-v1-128k",
-        "Custom...",
     ]
-    _DEFAULT_MODEL = "claude-sonnet-4-6"
-    if st.session_state.get("home_model_name") in (None, "", "o3-mini"):
+    _DEFAULT_MODEL = DEFAULT_MODEL
+    if st.session_state.get("home_model_name") in (None, "", "o3-mini", "claude-sonnet-4-6"):
         st.session_state["home_model_name"] = _DEFAULT_MODEL
-    _current_model = st.session_state.get("home_model_name", _DEFAULT_MODEL)
-    _preset_val = _current_model if _current_model in _MODEL_PRESETS else "Custom..."
-    _selected_preset = st.selectbox(
-        "Hypothesis generation model",
-        _MODEL_PRESETS,
-        index=_MODEL_PRESETS.index(_preset_val),
-        key="_home_model_preset",
-        help="OpenAI, Anthropic, or Kimi/Moonshot model for hypothesis/critique generation",
+    _model_picker(
+        "Hypothesis generation model", _MODEL_PRESETS, "home_model_name", _DEFAULT_MODEL,
+        "Model for hypothesis and critique generation. " + _MODEL_FORMAT_HELP, "home_model",
     )
-    if _selected_preset == "Custom...":
-        _custom = st.text_input("Custom model name", value=_current_model if _preset_val == "Custom..." else "", key="_home_model_custom")
-        st.session_state["home_model_name"] = _custom.strip() or _DEFAULT_MODEL
-    else:
-        st.session_state["home_model_name"] = _selected_preset
 
-    _model_for_validation = st.session_state.get("home_model_name", _DEFAULT_MODEL)
-    def _model_provider(m):
-        if m.startswith("claude-") or m.startswith("anthropic/"):
-            return "anthropic"
-        if m.startswith("gpt-") or m.startswith("o1") or m.startswith("o3") or m.startswith("o4"):
-            return "openai"
-        if m.startswith("kimi-") or m.startswith("moonshot-") or m.startswith("moonshot/"):
-            return "moonshot"
-        return "unknown"
-    _provider = _model_provider(_model_for_validation)
+    _EXEC_MODEL_PRESETS = [
+        "",  # same as hypothesis model
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-haiku-5-5",
+        "anthropic/claude-sonnet-4-6",
+        "bedrock/us.anthropic.claude-sonnet-5-5",
+        "bedrock/us.anthropic.claude-opus-5-5",
+    ]
+    if st.session_state.get("home_execution_model") == "claude-sonnet-4-6":
+        st.session_state["home_execution_model"] = ""  # old default
+    _model_picker(
+        "Execution model", _EXEC_MODEL_PRESETS, "home_execution_model", "",
+        "Model that runs the analysis in the notebook (Claude Agent SDK). Needs an Anthropic-compatible "
+        "endpoint: anthropic/..., bedrock/<Claude model ID>, or ollama/<model>. 'Same as hypothesis model' "
+        "falls back to Claude Sonnet 5.5 when the hypothesis model can't drive the agent: on Bedrock "
+        f"(e.g. for Amazon Ergo) bedrock/us.anthropic.claude-sonnet-5-5, otherwise {DEFAULT_MODEL}.",
+        "home_execution_model",
+    )
+
+    with st.expander("Endpoints and extra models"):
+        st.text_input(
+            "Hypothesis model base URL", key="home_base_url",
+            help="Optional. Overrides the endpoint for the hypothesis model, e.g. http://localhost:8000/v1 "
+            "for vLLM or a company gateway. Standard env vars (OPENAI_BASE_URL, ANTHROPIC_BASE_URL, "
+            "OLLAMA_HOST, AWS_REGION, ...) also work.",
+        )
+        st.text_input(
+            "Execution model base URL", key="home_execution_base_url",
+            help="Optional. An Anthropic-compatible endpoint for the execution agent (e.g. a gateway).",
+        )
+        st.text_input(
+            "DeepResearch model", key="home_research_model",
+            help="Optional. Needs the OpenAI or Anthropic API (built-in web search), e.g. "
+            "anthropic/claude-sonnet-5-5 or openai/gpt-6.2-astra. Defaults to the hypothesis model when it qualifies.",
+        )
 
     st.divider()
-    api_keys_ok = True
-    if _provider == "openai":
-        if not os.getenv("OPENAI_API_KEY"):
-            st.error("OPENAI_API_KEY not set")
-            api_keys_ok = False
-        else:
-            st.caption(f"Using OpenAI model `{_model_for_validation}`")
-    elif _provider == "anthropic":
-        if not os.getenv("ANTHROPIC_API_KEY"):
-            st.error("ANTHROPIC_API_KEY not set")
-            api_keys_ok = False
-        else:
-            st.caption(f"Using Anthropic model `{_model_for_validation}`")
-    elif _provider == "moonshot":
-        if not os.getenv("MOONSHOT_API_KEY"):
-            st.error("MOONSHOT_API_KEY not set")
-            api_keys_ok = False
-        else:
-            st.caption(f"Using Kimi/Moonshot model `{_model_for_validation}`")
-    else:
-        st.warning(f"Unknown provider for `{_model_for_validation}`. Ensure the correct API key is set.")
-        if not os.getenv("OPENAI_API_KEY") and not os.getenv("ANTHROPIC_API_KEY") and not os.getenv("MOONSHOT_API_KEY"):
-            st.error("No API keys set (OPENAI_API_KEY, ANTHROPIC_API_KEY, or MOONSHOT_API_KEY)")
-            api_keys_ok = False
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        st.error("ANTHROPIC_API_KEY not set (required for Claude execution agent)")
-        api_keys_ok = False
+    _model_problems, _model_labels = _validate_models(
+        st.session_state.get("home_model_name") or _DEFAULT_MODEL,
+        st.session_state.get("home_base_url") or "",
+        st.session_state.get("home_execution_model") or "",
+        st.session_state.get("home_execution_base_url") or "",
+        bool(st.session_state.get("home_use_deepresearch")),
+        st.session_state.get("home_research_model") or "",
+    )
+    for _label in _model_labels:
+        st.caption(_label)
+    for _problem in _model_problems:
+        st.error(_problem)
+    api_keys_ok = not _model_problems
 
     # Deferred reruns — processed here so ALL sidebar widgets above have already rendered
     # and committed their values to session state before the rerun fires.
@@ -973,30 +1026,22 @@ context_source: structured_fields
     _interactive_mode = st.session_state.home_interactive_mode
     _intervene_every = st.session_state.home_intervene_every
     _use_deepresearch = st.session_state.home_use_deepresearch
-    _model_name = st.session_state.home_model_name
-    _execution_model = st.session_state.get("home_execution_model", "claude-sonnet-4-6")
+    _model_name = st.session_state.home_model_name or DEFAULT_MODEL
+    _execution_model = st.session_state.get("home_execution_model") or ""
+    _base_url = (st.session_state.get("home_base_url") or "").strip()
+    _execution_base_url = (st.session_state.get("home_execution_base_url") or "").strip()
+    _research_model = (st.session_state.get("home_research_model") or "").strip()
     _h5ad_path = str(FIXED_H5AD_PATH) if DEMO_MODE else st.session_state.get("home_h5ad_path")
-    # Claude execution agent always needs ANTHROPIC_API_KEY; hypothesis model needs its own key
-    def __model_provider(m):
-        if m.startswith("claude-") or m.startswith("anthropic/"):
-            return "anthropic"
-        if m.startswith("kimi-") or m.startswith("moonshot-") or m.startswith("moonshot/"):
-            return "moonshot"
-        return "openai"
-    _hyp_provider = __model_provider(_model_name)
-    _hyp_key_ok = (
-        bool(os.getenv("OPENAI_API_KEY")) if _hyp_provider == "openai"
-        else bool(os.getenv("MOONSHOT_API_KEY")) if _hyp_provider == "moonshot"
-        else bool(os.getenv("ANTHROPIC_API_KEY"))
+    _model_problems, _ = _validate_models(
+        _model_name, _base_url, _execution_model, _execution_base_url, bool(_use_deepresearch), _research_model
     )
-    _api_ok = _hyp_key_ok and bool(os.getenv("ANTHROPIC_API_KEY"))
     _has_h5ad = _h5ad_path and Path(_h5ad_path).exists()
     if context_source == "Structured fields":
         _has_paper = bool((st.session_state.get("home_dataset_summary") or "").strip())
     else:
         _has_paper = bool(_paper.strip()) or (_paper_file_path and Path(_paper_file_path).exists())
-    if not _api_ok:
-        _run_validation_error = "Set API keys in your environment and restart."
+    if _model_problems:
+        _run_validation_error = "Fix the model settings in the sidebar: " + "; ".join(_model_problems)
     elif not _has_h5ad:
         _run_validation_error = (
             f"Fixed demo dataset not found at: {FIXED_H5AD_PATH}"
@@ -1039,7 +1084,10 @@ context_source: structured_fields
             "execution_mode": "claude",
             "max_iterations": int(_max_iterations),
             "model_name": _model_name,
+            "base_url": _base_url,
             "execution_model": _execution_model,
+            "execution_base_url": _execution_base_url,
+            "research_model": _research_model,
             "use_deepresearch": _use_deepresearch,
             "intervene_every": int(_intervene_every),
             "ding_on_pause": bool(st.session_state.get("home_ding_on_pause", False)),
@@ -1064,10 +1112,16 @@ context_source: structured_fields
         # only happen when the user clicks Stop.
         intervene = int(_intervene_every) if _interactive_mode else 999999
         cmd.extend(["--interactive", "--intervene-every", str(intervene)])
+        if _base_url:
+            cmd.extend(["--base-url", _base_url])
         if _execution_model:
             cmd.extend(["--execution-model", _execution_model])
+        if _execution_base_url:
+            cmd.extend(["--execution-base-url", _execution_base_url])
         if _use_deepresearch:
             cmd.append("--deepresearch")
+            if _research_model:
+                cmd.extend(["--research-model", _research_model])
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["CELLVOYAGER_GUI_INTERACTIVE"] = "1"

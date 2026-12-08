@@ -6,9 +6,58 @@ import os
 import argparse
 from pathlib import Path
 from dotenv import load_dotenv
-from cellvoyager.agent import AnalysisAgentV2
+from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
+from cellvoyager.llm.spec import describe_aws_auth, resolve_execution_spec, resolve_research_spec
 
 load_dotenv()
+
+
+def _check_models(args, cfg=None) -> int:
+    """Validate every model role's spec and credentials before any work starts.
+    Returns 0 if usable, 1 after printing the problems."""
+    cfg = cfg or {}
+    mode = cfg.get("execution_mode", args.execution_mode)
+    problems = []
+    try:
+        hyp = parse_model_spec(cfg.get("model_name") or args.model_name, cfg.get("base_url") or args.base_url)
+        roles = {"hypothesis": hyp}
+        roles["execution"] = resolve_execution_spec(
+            args.execution_model or cfg.get("execution_model"),
+            args.execution_base_url or cfg.get("execution_base_url"),
+            hyp,
+            mode,
+        )
+        if mode == "claude":
+            from cellvoyager.llm.claude_code import claude_code_settings
+
+            claude_code_settings(roles["execution"])
+        utility = args.utility_model or cfg.get("utility_model")
+        if utility:
+            roles["utility"] = parse_model_spec(utility)
+        if args.deepresearch or cfg.get("use_deepresearch"):
+            research = resolve_research_spec(args.research_model, hyp)
+            if research is None:
+                print("⚠️  --deepresearch: no OpenAI or Anthropic API model available; the step will be skipped")
+            else:
+                roles["research"] = research
+    except LLMConfigError as e:
+        print(f"❌ Error: {e}")
+        return 1
+    for role, spec in roles.items():
+        if role == "execution" and spec.provider == "anthropic" and args.anthropic_api_key:
+            continue
+        problem = check_credentials(spec, verify=True)
+        if problem:
+            problems.append(f"{role} model: {problem}")
+    if problems:
+        for p in problems:
+            print(f"❌ Error: {p}")
+        return 1
+    for role, spec in roles.items():
+        print(f"   {role.capitalize()} model: {describe(spec)}")
+    if any(spec.provider == "bedrock" for spec in roles.values()):
+        print(f"   AWS credentials: {describe_aws_auth()}")
+    return 0
 
 
 def main():
@@ -42,7 +91,7 @@ def main():
     parser.add_argument(
         "--anthropic-api-key",
         default=None,
-        help="Anthropic API key for Claude execution mode (or set ANTHROPIC_API_KEY env)",
+        help="Anthropic API key for the Claude execution agent (default: ANTHROPIC_API_KEY env)",
     )
 
     # Jupyter options (for execution_mode=claude)
@@ -71,13 +120,45 @@ def main():
     # Optional arguments with defaults
     parser.add_argument(
         "--model-name",
-        default="claude-sonnet-4-6",
-        help="LLM model for hypothesis generation — OpenAI, Anthropic, or Kimi/Moonshot (e.g. o3-mini, gpt-4o, claude-sonnet-4-5, kimi-k2.5). Default: claude-sonnet-4-6",
+        default=DEFAULT_MODEL,
+        help=(
+            "Hypothesis-generation model as provider/model: openai/..., anthropic/..., "
+            "bedrock/<Bedrock model ID>, ollama/..., moonshot/..., openai-compatible/... "
+            f"Bare names like claude-sonnet-5-5 or gpt-5.2 also work. Default: {DEFAULT_MODEL}"
+        ),
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Endpoint override for --model-name (e.g. http://localhost:8000/v1 for vLLM, or a gateway URL)",
     )
     parser.add_argument(
         "--execution-model",
         default=None,
-        help="Anthropic model for the Claude execution agent (e.g. claude-sonnet-4-6, claude-opus-4-6). Defaults to the Claude Code CLI default.",
+        help=(
+            "Model for code execution. Claude mode needs an Anthropic-compatible endpoint: "
+            "anthropic/<model>, bedrock/<Claude model ID>, or ollama/<model>. Legacy mode takes any "
+            "provider. Defaults to --model-name when it qualifies, else " + DEFAULT_MODEL
+        ),
+    )
+    parser.add_argument(
+        "--execution-base-url",
+        default=None,
+        help="Endpoint override for --execution-model (e.g. an Anthropic-compatible gateway)",
+    )
+    parser.add_argument(
+        "--research-model",
+        default=None,
+        help=(
+            "Model for --deepresearch (needs the OpenAI or Anthropic API for web search). "
+            "Defaults to the hypothesis model when it qualifies, else openai/gpt-6.2-astra or "
+            "anthropic/claude-sonnet-5-5 depending on which key is set"
+        ),
+    )
+    parser.add_argument(
+        "--utility-model",
+        default=None,
+        help="Model for short progress summaries and notebook chat (default: --model-name)",
     )
     parser.add_argument(
         "--num-analyses",
@@ -181,15 +262,7 @@ def main():
 
     args = parser.parse_args()
 
-    # OpenAI API key — required for legacy execution mode and deep research,
-    # optional for claude execution mode.
-    openai_api_key = os.getenv("OPENAI_API_KEY")
-    needs_openai = (args.execution_mode != "claude") or args.deepresearch
-    if needs_openai and not openai_api_key:
-        print("❌ Error: OPENAI_API_KEY environment variable not set")
-        print("Please set your OpenAI API key: export OPENAI_API_KEY='your-key-here'")
-        print("(Not required when using --execution-mode claude without --deepresearch)")
-        return 1
+    openai_api_key = os.getenv("OPENAI_API_KEY")  # only used by older DeepResearch callers
 
     # Resume mode: handle separately before normal validation
     if args.resume:
@@ -206,13 +279,12 @@ def main():
         if not notebook_path.exists():
             print(f"❌ Error: Notebook not found: {notebook_path}")
             return 1
-        anthropic_api_key = args.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY")
-        if not anthropic_api_key:
-            print("❌ Error: ANTHROPIC_API_KEY required for resume (claude execution)")
-            return 1
         exec_mode = cfg.get("execution_mode", "claude")
         if exec_mode != "claude":
             print("❌ Error: Resume only supports execution_mode=claude")
+            return 1
+        cfg["use_deepresearch"] = False  # resume never re-runs the research step
+        if _check_models(args, cfg):
             return 1
         intervene = args.resume_intervene_every if args.resume_intervene_every is not None else cfg.get("intervene_every", 1)
         print("🔄 Resume mode: restoring kernel state, then entering interactive mode...")
@@ -223,13 +295,18 @@ def main():
             "stop_jupyter_on_complete": args.stop_jupyter_on_complete,
             "interactive_mode": True,
             "intervene_every": intervene,
-            "execution_model": args.execution_model or cfg.get("execution_model"),
         }
+        from cellvoyager.agent import AnalysisAgentV2
+
         agent = AnalysisAgentV2(
             h5ad_path=cfg["h5ad_path"],
             paper_summary_path=cfg["paper_path"],
             openai_api_key=openai_api_key,
             model_name=cfg.get("model_name", args.model_name),
+            base_url=cfg.get("base_url") or args.base_url,
+            execution_model=args.execution_model or cfg.get("execution_model"),
+            execution_base_url=args.execution_base_url or cfg.get("execution_base_url"),
+            utility_model=args.utility_model or cfg.get("utility_model"),
             analysis_name=cfg["analysis_name"],
             num_analyses=1,
             max_iterations=cfg.get("max_iterations", args.max_iterations),
@@ -242,9 +319,9 @@ def main():
             use_documentation=not args.no_documentation,
             log_prompts=args.log_prompts,
             max_fix_attempts=args.max_fix_attempts,
-            use_deepresearch_background=cfg.get("use_deepresearch", False),
+            use_deepresearch_background=False,
             execution_mode=exec_mode,
-            anthropic_api_key=anthropic_api_key,
+            anthropic_api_key=args.anthropic_api_key,
             **resume_exec_kwargs,
         )
         try:
@@ -256,14 +333,6 @@ def main():
             return 1
         except Exception as e:
             print(f"❌ Error during resume: {e}")
-            return 1
-
-    # Check Anthropic API key when using claude execution
-    if args.execution_mode == "claude":
-        anthropic_api_key = args.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY")
-        if not anthropic_api_key:
-            print("❌ Error: ANTHROPIC_API_KEY required for --execution-mode claude")
-            print("Set the env var or pass --anthropic-api-key")
             return 1
 
     # Check if required files exist
@@ -279,7 +348,8 @@ def main():
     print(f"   H5AD file: {args.h5ad_path}")
     print(f"   Paper summary: {args.paper_path}")
     print(f"   Analysis name: {args.analysis_name}")
-    print(f"   Model: {args.model_name}")
+    if _check_models(args):
+        return 1
     print(f"   Number of analyses: {args.num_analyses}")
     print(f"   Max iterations: {args.max_iterations}")
     print(f"   Execution mode: {args.execution_mode}")
@@ -302,14 +372,20 @@ def main():
             "stop_jupyter_on_complete": args.stop_jupyter_on_complete,
             "interactive_mode": args.interactive,
             "intervene_every": args.intervene_every,
-            "execution_model": args.execution_model,
         }
+
+    from cellvoyager.agent import AnalysisAgentV2
 
     agent = AnalysisAgentV2(
         h5ad_path=args.h5ad_path,
         paper_summary_path=args.paper_path,
         openai_api_key=openai_api_key,
         model_name=args.model_name,
+        base_url=args.base_url,
+        execution_model=args.execution_model,
+        execution_base_url=args.execution_base_url,
+        research_model=args.research_model,
+        utility_model=args.utility_model,
         analysis_name=args.analysis_name,
         num_analyses=args.num_analyses,
         max_iterations=args.max_iterations,
@@ -324,7 +400,7 @@ def main():
         max_fix_attempts=args.max_fix_attempts,
         use_deepresearch_background=args.deepresearch,
         execution_mode=args.execution_mode,
-        anthropic_api_key=args.anthropic_api_key or os.getenv("ANTHROPIC_API_KEY"),
+        anthropic_api_key=args.anthropic_api_key,
         **execution_kwargs,
     )
 
