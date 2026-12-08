@@ -100,7 +100,11 @@ for key, default in [
     ("home_intervene_every", 1),
     ("home_ding_on_pause", False),
     ("home_use_deepresearch", False),
-    ("home_model_name", "o3-mini"),
+    ("home_model_name", "anthropic/claude-sonnet-5-5"),
+    ("home_execution_model", ""),
+    ("home_base_url", ""),
+    ("home_execution_base_url", ""),
+    ("home_research_model", ""),
     ("session_runs", []),
 ]:
     if key not in st.session_state:
@@ -238,33 +242,38 @@ def _extract_agent_summary_from_notebook(nb_path: Path) -> str:
         "Summarize what the analysis has done so far in exactly 2 short bullet points. "
         "Just return the 2 bullet points, nothing else.\n\n" + context
     )
-    # Try Anthropic first, then OpenAI
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY")
-    if anthropic_key:
+    llm = _utility_llm(nb_path.parent)
+    if llm is not None:
         try:
-            import anthropic
-            client = anthropic.Anthropic(api_key=anthropic_key)
-            resp = client.messages.create(
-                model="claude-haiku-4-5-20251001", max_tokens=150,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            if resp.content:
-                return resp.content[0].text.strip()
-        except Exception:
-            pass
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        try:
-            from openai import OpenAI
-            client = OpenAI(api_key=openai_key)
-            resp = client.chat.completions.create(
-                model="gpt-4o-mini", max_tokens=150,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return (resp.choices[0].message.content or "").strip()
-        except Exception:
-            pass
+            summary = llm.complete(prompt)
+            if summary:
+                return summary
+        except Exception as e:
+            print(f"[cellvoyager gui] summary failed ({llm.spec.id}): {e}", file=sys.stderr)
     return "Paused by user."
+
+
+def _utility_llm(output_dir):
+    """LLM client for GUI summaries and chat: the run's utility model, else its hypothesis model."""
+    spec, base_url = None, None
+    try:
+        cfg = json.loads((Path(output_dir) / _RUN_CONFIG_FILE).read_text(encoding="utf-8"))
+        if cfg.get("utility_model"):
+            spec, base_url = cfg["utility_model"], cfg.get("utility_base_url")
+        else:
+            spec, base_url = cfg.get("model_name"), cfg.get("base_url")
+    except Exception:
+        pass
+    spec = spec or os.environ.get("CELLVOYAGER_UTILITY_MODEL") or st.session_state.get("home_model_name")
+    if not spec:
+        return None
+    try:
+        from cellvoyager.llm import get_client
+
+        return get_client(spec, base_url=base_url or None)
+    except Exception as e:
+        print(f"[cellvoyager gui] can't create model client for {spec}: {e}", file=sys.stderr)
+        return None
 
 
 def _request_pause() -> bool:
@@ -1010,35 +1019,19 @@ def _chat_via_api(messages: list, output_dir: str, analysis_idx: int | None = No
         "The user is viewing the Jupyter notebook with your results. Answer their questions concisely based on the notebook content below.\n\n"
         "Notebook content:\n" + (context or "(no notebook loaded)")
     )
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY")
-    if anthropic_key:
-        try:
-            import anthropic
-            client = anthropic.Anthropic(api_key=anthropic_key)
-            api_messages = [{"role": m["role"], "content": m["content"]} for m in messages]
-            resp = client.messages.create(
-                model="claude-sonnet-4-5", max_tokens=1024, system=system, messages=api_messages,
-            )
-            if resp.content and len(resp.content) > 0:
-                return resp.content[0].text.strip()
-            return None
-        except Exception:
-            pass
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        try:
-            from openai import OpenAI
-            client = OpenAI(api_key=openai_key)
-            api_messages = [{"role": "system", "content": system}]
-            for m in messages:
-                api_messages.append({"role": m["role"], "content": m["content"]})
-            resp = client.chat.completions.create(
-                model="gpt-4o-mini", messages=api_messages, max_tokens=1024,
-            )
-            return (resp.choices[0].message.content or "").strip()
-        except Exception:
-            pass
-    return None
+    llm = _utility_llm(output_dir)
+    if llm is None:
+        return None
+    try:
+        api_messages = [
+            {"role": m["role"], "content": m["content"]}
+            for m in messages
+            if m.get("role") in ("user", "assistant")
+        ]
+        return llm.complete(api_messages, system=system) or None
+    except Exception as e:
+        print(f"[cellvoyager gui] chat failed ({llm.spec.id}): {e}", file=sys.stderr)
+        return None
 
 
 def _render_chat_box(

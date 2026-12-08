@@ -18,19 +18,21 @@ dependencies:
   - python-igraph
   - leidenalg
   - h5py
-  - instructor
-  - litellm
   - pillow
   - nbformat
   - nbconvert
   - ipykernel
   - tqdm
   - python-dotenv
+  - markdown              # used by the GUI
+  - pydantic>=2
+  - boto3>=1.42          # Amazon Bedrock (Converse API, structured outputs)
   - pip
   - pip:
-      - openai
-      - anthropic
+      - openai>=2.0                # OpenAI Responses API + OpenAI-compatible servers
+      - anthropic[bedrock]>=1.0    # Claude API, Anthropic-compatible servers, Claude in Amazon Bedrock
+      - claude-agent-sdk>=0.2      # Claude execution agent
+      - mcp                        # notebook tools server (1.x and 2.x both supported)
       - celltypist
       - streamlit
       - streamlit-extras
-      - claude-agent-sdk

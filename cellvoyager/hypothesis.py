@@ -3,49 +3,14 @@ Hypothesis generation module.
 Extracted from agent.py - Phase 1: Idea Generation.
 """
 import os
-import instructor
-import litellm
 from pydantic import BaseModel
+from cellvoyager.llm import LLMClient, get_client
 from cellvoyager.utils import get_documentation
-
-litellm.drop_params = True  # ignore unsupported params per-model silently
-
-# Instructor client wrapping LiteLLM — handles retries, validation, and structured output
-# for all OpenAI and Anthropic models uniformly.
-_instructor_client = instructor.from_litellm(litellm.completion)
-
-
-_MODEL_ALIASES = {
-    "gpt-5.3": "openai/gpt-5.3-chat-latest",
-    "gpt-5.2": "openai/gpt-5.2-chat-latest",
-    "kimi-k2": "moonshot/kimi-k2",
-    "kimi-k2.5": "moonshot/kimi-k2.5",
-    "kimi-latest": "moonshot/kimi-latest",
-}
-
-
-def _normalize_model_name(model: str) -> str:
-    """Add provider prefix for litellm if not already present."""
-    if model in _MODEL_ALIASES:
-        return _MODEL_ALIASES[model]
-    if "/" in model:
-        return model  # already has provider prefix
-    if model.startswith("claude-") or model.startswith("anthropic"):
-        return model  # litellm auto-detects Anthropic models
-    # Moonshot/Kimi models — LiteLLM uses moonshot/ prefix, env: MOONSHOT_API_KEY
-    if model.startswith(("kimi-", "moonshot-v1")):
-        return f"moonshot/{model}"
-    # Known auto-detected OpenAI models
-    _auto_detected = {"gpt-4o", "gpt-4o-mini", "gpt-4", "gpt-3.5-turbo", "o1", "o3-mini", "o3", "o4-mini"}
-    if model in _auto_detected:
-        return model
-    # For newer OpenAI models add the prefix
-    if model.startswith(("gpt-", "o1-", "o3-", "o4-")):
-        return f"openai/{model}"
-    return model
 
 
 class AnalysisPlan(BaseModel):
+    """A hypothesis, a step-by-step analysis plan, and the code for its first step."""
+
     hypothesis: str
     analysis_plan: list[str]
     first_step_code: str
@@ -74,9 +39,18 @@ class HypothesisGenerator:
         deepresearch_background="",
         log_prompts=False,
         client=None,  # kept for backward compat, unused
+        base_url=None,
+        llm: LLMClient | None = None,
     ):
-        # Ensure litellm can route the model — add provider prefix if needed
-        self.model_name = _normalize_model_name(model_name)
+        """
+        Args:
+            model_name: Model spec, e.g. "anthropic/claude-sonnet-5-5", "bedrock/us.anthropic...",
+                "ollama/qwen3"; bare names like "claude-sonnet-5-5" also work.
+            base_url: Optional endpoint override for this model's provider.
+            llm: Pre-built client (overrides model_name/base_url).
+        """
+        self.llm = llm or get_client(model_name, base_url=base_url)
+        self.model_name = self.llm.spec.id
         self.prompt_dir = prompt_dir
         self.coding_guidelines = coding_guidelines
         self.coding_system_prompt = coding_system_prompt
@@ -89,19 +63,20 @@ class HypothesisGenerator:
         self.deepresearch_background = deepresearch_background
         self.log_prompts = log_prompts
 
+    @staticmethod
+    def _split_system(messages: list) -> tuple[str | None, list]:
+        system = "\n\n".join(m["content"] for m in messages if m["role"] == "system") or None
+        return system, [m for m in messages if m["role"] != "system"]
+
     def _complete_structured(self, messages: list) -> dict:
-        """Call LiteLLM via instructor and return a validated AnalysisPlan dict."""
-        result = _instructor_client.chat.completions.create(
-            model=self.model_name,
-            messages=list(messages),
-            response_model=AnalysisPlan,
-        )
-        return result.model_dump()
+        """Return a validated AnalysisPlan dict (native JSON-schema output where the provider supports it)."""
+        system, rest = self._split_system(messages)
+        return self.llm.complete_structured(rest, AnalysisPlan, system=system).model_dump()
 
     def _complete(self, messages: list) -> str:
-        """Call LiteLLM for plain-text responses (e.g. critique feedback)."""
-        response = litellm.completion(model=self.model_name, messages=list(messages))
-        return response.choices[0].message.content
+        """Plain-text completion (e.g. critique feedback)."""
+        system, rest = self._split_system(messages)
+        return self.llm.complete(rest, system=system)
 
     def generate_jupyter_summary(self, notebook_cells):
         """Generate a comprehensive summary of notebook cells including source code and outputs (including errors)"""

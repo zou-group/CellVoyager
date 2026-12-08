@@ -7,7 +7,6 @@ import os
 import datetime
 import pandas as pd
 import numpy as np
-import openai
 import h5py
 from h5py import Dataset, Group
 
@@ -15,6 +14,8 @@ import anndata
 
 from cellvoyager.hypothesis import HypothesisGenerator
 from cellvoyager.execution.legacy import IdeaExecutor
+from cellvoyager.llm import LLMRefusal, describe, get_client, parse_model_spec
+from cellvoyager.llm.spec import resolve_execution_spec, resolve_research_spec
 from cellvoyager.logger import Logger
 from cellvoyager.deepresearch import DeepResearcher
 
@@ -43,20 +44,40 @@ class AnalysisAgentV2:
         use_deepresearch_background=True,
         execution_mode="legacy",
         anthropic_api_key=None,
+        base_url=None,
+        execution_model=None,
+        execution_base_url=None,
+        research_model=None,
+        utility_model=None,
         **execution_kwargs,
     ):
         """
         Args:
+            model_name: Hypothesis-generation model spec, e.g. "anthropic/claude-sonnet-5-5",
+                "bedrock/anthropic.claude-sonnet-5-5", "ollama/qwen3" (see cellvoyager/llm/spec.py).
+            base_url: Optional endpoint override for the hypothesis model.
             execution_mode: "legacy" (default) uses IdeaExecutor;
-                "claude" uses ClaudeJupyterExecutor from execution.py (live Jupyter + Claude Agent SDK).
-            anthropic_api_key: Required when execution_mode="claude". Can also set ANTHROPIC_API_KEY env.
+                "claude" uses ClaudeJupyterExecutor (live Jupyter + Claude Agent SDK).
+            execution_model / execution_base_url: Model (and endpoint) for code execution.
+                Defaults to the hypothesis model when it can do the job.
+            research_model: Model for the web-search research step (OpenAI or Anthropic API).
+            utility_model: Model for short summaries/chat. Defaults to the hypothesis model.
+            anthropic_api_key: Optional explicit Anthropic key for the Claude execution agent.
             **execution_kwargs: Passed to ClaudeJupyterExecutor when execution_mode="claude",
                 e.g. jupyter_port=8888, auto_start_jupyter=True, stop_jupyter_on_complete=False.
         """
         self.h5ad_path = h5ad_path
         self.paper_summary = open(paper_summary_path).read()
         self.openai_api_key = openai_api_key
-        self.model_name = model_name
+
+        # Resolve every model role up front so configuration errors surface before any work.
+        self.hypothesis_llm = get_client(model_name, base_url=base_url)
+        hypothesis_spec = self.hypothesis_llm.spec
+        self.model_name = hypothesis_spec.id
+        self.execution_spec = resolve_execution_spec(
+            execution_model, execution_base_url, hypothesis_spec, execution_mode
+        )
+        self.utility_spec = parse_model_spec(utility_model) if utility_model else hypothesis_spec
         self.analysis_name = analysis_name
         self.max_iterations = max_iterations
         self.num_analyses = num_analyses
@@ -70,8 +91,6 @@ class AnalysisAgentV2:
         else:
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             self.output_dir = os.path.join(output_home, "outputs", f"{analysis_name}_{timestamp}")
-
-        self.client = openai.OpenAI(api_key=openai_api_key) if openai_api_key else None
 
         self.use_self_critique = use_self_critique
         self.use_VLM = use_VLM
@@ -120,20 +139,31 @@ class AnalysisAgentV2:
         # DeepResearch for idea generation
         self.deepresearch_background = ""
         if self.use_deepresearch_background:
-            print("Running DeepResearch...")
-            try:
-                deepresearch = DeepResearcher(self.openai_api_key)
-                dr_summary = deepresearch.research_from_paper_summary(
-                    self.paper_summary, self.adata_summary, AVAILABLE_PACKAGES
+            research_spec = resolve_research_spec(research_model, hypothesis_spec)
+            if research_spec is None:
+                print(
+                    "Warning: DeepResearch skipped: it needs an OpenAI or Anthropic API model with web "
+                    "search (set --research-model, OPENAI_API_KEY or ANTHROPIC_API_KEY)."
                 )
-                self.deepresearch_background = dr_summary.strip()
-                print("✅ DeepResearch completed")
-                print("DEEPRESEARCH BACKGROUND: ", self.deepresearch_background[:100])
-            except Exception as e:
-                print(f"Warning: DeepResearch failed or was skipped: {e}")
+            else:
+                print(f"Running DeepResearch with {describe(research_spec)}...")
+                try:
+                    deepresearch = DeepResearcher(self.openai_api_key, model=research_spec)
+                    dr_summary = deepresearch.research_from_paper_summary(
+                        self.paper_summary, self.adata_summary, AVAILABLE_PACKAGES
+                    )
+                    self.deepresearch_background = dr_summary.strip()
+                    if self.deepresearch_background:
+                        print("✅ DeepResearch completed")
+                        print("DEEPRESEARCH BACKGROUND: ", self.deepresearch_background[:100])
+                    else:
+                        print("Warning: DeepResearch returned an empty report")
+                except Exception as e:
+                    print(f"Warning: DeepResearch failed or was skipped: {type(e).__name__}: {e}")
 
         # (1) Hypothesis generation module
         self.hypothesis_generator = HypothesisGenerator(
+            llm=self.hypothesis_llm,
             model_name=self.model_name,
             prompt_dir=self.prompt_dir,
             coding_guidelines=self.coding_guidelines,
@@ -151,8 +181,7 @@ class AnalysisAgentV2:
         # (2) Idea execution module
         shared_executor_kwargs = dict(
             hypothesis_generator=self.hypothesis_generator,
-            client=self.client,
-            model_name=self.model_name,
+            model_name=self.execution_spec.id,
             prompt_dir=self.prompt_dir,
             coding_guidelines=self.coding_guidelines,
             coding_system_prompt=self.coding_system_prompt,
@@ -173,11 +202,13 @@ class AnalysisAgentV2:
             from cellvoyager.execution.claude import ClaudeJupyterExecutor
             self.executor = ClaudeJupyterExecutor(
                 **shared_executor_kwargs,
-                anthropic_api_key=anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY"),
+                anthropic_api_key=anthropic_api_key,
+                execution_model=self.execution_spec,
+                utility_model=self.utility_spec,
                 **execution_kwargs,
             )
         else:
-            self.executor = IdeaExecutor(**shared_executor_kwargs)
+            self.executor = IdeaExecutor(llm=get_client(self.execution_spec), **shared_executor_kwargs)
 
     def _summarize_adata_full(self, h5ad_path, length_cutoff=25):
         """Summarize all AnnData attributes: .obs, .var, .obsm, .layers, .uns, .obsp, .varp."""
@@ -423,14 +454,11 @@ class AnalysisAgentV2:
                     if _user_stopped:
                         break
 
-            except ValueError as e:
-                if "OpenAI API refused" in str(e) or "OpenAI API returned None" in str(e):
-                    print(f"🚫 API refusal/error for Analysis {analysis_idx+1}. Skipping to next analysis.")
-                    print(f"   Error: {str(e)}")
-                    past_analyses += f"Analysis {analysis_idx+1}: Skipped due to API refusal/error.\n\n"
-                    continue
-                else:
-                    raise
+            except LLMRefusal as e:
+                print(f"🚫 Model declined Analysis {analysis_idx+1}. Skipping to next analysis.")
+                print(f"   Details: {e}")
+                past_analyses += f"Analysis {analysis_idx+1}: Skipped because the model declined the request.\n\n"
+                continue
 
         # Clean up resources (IdeaExecutor owns the kernel; ClaudeJupyterExecutor manages Jupyter)
         if hasattr(self.executor, "stop_persistent_kernel"):

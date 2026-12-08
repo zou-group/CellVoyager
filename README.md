@@ -18,11 +18,94 @@ conda env create -f environment.yml
 conda activate CellVoyager
 ```
 
-CellVoyager requires API keys depending on which models you use. Create a `.env` file in the project root:
+CellVoyager needs credentials for the model providers you use. Put them in a `.env` file in the project root (only the ones you need):
 
 ```
-OPENAI_API_KEY=sk-xxxxxxxxxxxxx
 ANTHROPIC_API_KEY=sk-ant-xxxxxxxxxxxxx
+OPENAI_API_KEY=sk-xxxxxxxxxxxxx
+```
+
+# Models and providers
+
+CellVoyager uses a model for several roles. Each one is set with a `provider/model` string:
+
+| Role | CLI flag | Default |
+|---|---|---|
+| Hypothesis generation and critique | `--model-name` (`--base-url`) | `anthropic/claude-sonnet-5-5` |
+| Code execution | `--execution-model` (`--execution-base-url`) | the hypothesis model if it can drive the execution agent, else `anthropic/claude-sonnet-5-5` |
+| DeepResearch background (`--deepresearch`) | `--research-model` | the hypothesis model if it's on the OpenAI or Anthropic API, else `openai/gpt-6.2-astra` or `anthropic/claude-sonnet-5-5`, depending on which key is set |
+| Progress summaries and notebook chat in the GUI | `--utility-model` | the hypothesis model |
+
+| Provider prefix | What it talks to | Configuration |
+|---|---|---|
+| `anthropic/` | Claude API (Messages API), or any Anthropic-compatible server | `ANTHROPIC_API_KEY` (or `ANTHROPIC_AUTH_TOKEN`), optional `ANTHROPIC_BASE_URL` |
+| `openai/` | OpenAI API (Responses API) | `OPENAI_API_KEY`, optional `OPENAI_BASE_URL` |
+| `bedrock/` | Amazon Bedrock. `anthropic.claude-*` IDs use Claude in Amazon Bedrock (bedrock-mantle). Every other ID, such as the `us.`/`global.` inference profiles for Claude and Amazon Ergo, or an ARN, uses the Converse API | Standard AWS credentials (`AWS_PROFILE`, SSO, access keys, instance roles) or `AWS_BEARER_TOKEN_BEDROCK`; `AWS_REGION` |
+| `ollama/` | Ollama (local or Ollama cloud models) | `OLLAMA_HOST` (default `http://localhost:11434`) |
+| `moonshot/` | Moonshot / Kimi | `MOONSHOT_API_KEY` |
+| `openai-compatible/` | Any OpenAI-compatible server: vLLM, LM Studio, llama.cpp, LiteLLM proxy, OpenRouter, Azure OpenAI v1, ... | `OPENAI_COMPATIBLE_BASE_URL`, optional `OPENAI_COMPATIBLE_API_KEY` |
+
+Bare names still work: `claude-*` means `anthropic/`, `gpt-*` and `o*` mean `openai/`, `kimi-*` means `moonshot/`, and Bedrock model IDs mean `bedrock/`.
+
+The execution agent (the default `claude` execution mode) runs on the Claude Agent SDK, so it needs an endpoint that speaks the Anthropic Messages API: `anthropic/...` (including an Anthropic-compatible server via `--execution-base-url`), `bedrock/<Claude model ID>`, or `ollama/<model>` (Ollama 0.14 or later). For models that only speak the OpenAI API, use `--execution-mode legacy`, which works with every provider. Its plot interpretation step sends images to the execution model; with a text-only model such as Amazon Ergo it interprets the text output instead.
+
+The DeepResearch step uses the provider's built-in web search tool, so it needs the OpenAI or Anthropic API. On other providers it is skipped with a warning.
+
+Structured output uses each provider's native JSON-schema mode. If an endpoint doesn't support it (some local servers), CellVoyager asks for JSON in the prompt, validates it, and retries.
+
+Optional environment settings: `CELLVOYAGER_MAX_OUTPUT_TOKENS` (default 16000 for Claude models), `CELLVOYAGER_REASONING_EFFORT` (e.g. `low`, `medium`, `high`), `CELLVOYAGER_LLM_TIMEOUT` (seconds, default 600). On the Claude API, refusal fallbacks are on for Opus 5.5, Sonnet 5.5 and the Fable 5.1/5.2 models: the API retries a declined request on a fallback model. Set `CELLVOYAGER_ANTHROPIC_FALLBACKS=0` to turn this off.
+
+## Examples
+
+Anthropic API (the default):
+
+```bash
+python run_cellvoyager.py --h5ad-path data.h5ad --paper-path summary.txt
+```
+
+Amazon Bedrock, using Claude for everything (a `us.` cross-region inference profile; `anthropic.claude-sonnet-5-5` would use the Mantle endpoint instead, where your account has access to it):
+
+```bash
+export AWS_PROFILE=my-bedrock-profile AWS_REGION=us-west-2
+python run_cellvoyager.py --model-name bedrock/us.anthropic.claude-sonnet-5-5 --h5ad-path data.h5ad --paper-path summary.txt
+```
+
+Amazon Ergo on Bedrock for hypotheses. Ergo has no Anthropic Messages API, so it can't run the Claude execution agent; execution defaults to Claude Sonnet 5.5 on Bedrock with the same region prefix (`us.` here):
+
+```bash
+python run_cellvoyager.py --model-name bedrock/us.amazon.ergo-1.0 --h5ad-path data.h5ad --paper-path summary.txt
+```
+
+Ergo for everything, using the legacy executor. Ergo takes text only, so results are interpreted from text output rather than plots:
+
+```bash
+python run_cellvoyager.py --execution-mode legacy --model-name bedrock/us.amazon.ergo-1.0 \
+    --h5ad-path data.h5ad --paper-path summary.txt
+```
+
+Ergo is called only through its inference profiles: `us.amazon.ergo-1.0` keeps requests in US regions, and `global.amazon.ergo-1.0` can route to any commercial region. Ergo always reasons; set `CELLVOYAGER_REASONING_EFFORT` (`low` to `max`) to control how much.
+
+Bedrock serves each model on its own set of endpoints, and model access varies by account and region. If an `anthropic.` (Mantle) ID returns "model does not exist", try the model's `us.`/`global.` inference profile ID, which goes through the Converse API (`aws bedrock list-inference-profiles` lists them).
+
+Ollama (local models or Ollama cloud models), for both roles:
+
+```bash
+python run_cellvoyager.py --model-name ollama/qwen3-coder --h5ad-path data.h5ad --paper-path summary.txt
+```
+
+vLLM, LM Studio, or a company gateway that speaks the OpenAI API, with the legacy executor:
+
+```bash
+python run_cellvoyager.py --execution-mode legacy \
+    --model-name openai-compatible/Qwen/Qwen3-32B --base-url http://localhost:8000/v1 \
+    --h5ad-path data.h5ad --paper-path summary.txt
+```
+
+An Anthropic-compatible gateway for the execution agent:
+
+```bash
+python run_cellvoyager.py --execution-model anthropic/claude-sonnet-5-5 \
+    --execution-base-url https://llm-gateway.example.com --h5ad-path data.h5ad --paper-path summary.txt
 ```
 
 # Usage
@@ -54,9 +137,10 @@ It also simulatenously builds a Jupyter notebook in your `outputs/` folder.
 | Max steps per analysis | Maximum number of steps for each analysis (can always extend during the analysis if needed) |
 | Interactive mode | Pauses at every N steps (specified below the checkbox) for user feedback; recommended to have on |
 | Notify | Plays a notification sound when the agent is ready for user feedback |
-| DeepResearch | Whether or not to call OpenAI's DeepResearch agent to get additional biological background prior to idea generation |
-| Execution model | Select from the options which LLM to use for all code generation (if using custom; use LiteLLM naming convention) |
-| Hypothesis generation model | Select from the options which LLM to use for hypothesis generation |
+| DeepResearch | Runs a web-search research step (OpenAI or Anthropic API) for extra biological background before idea generation |
+| Hypothesis generation model | Model for hypothesis generation and critique. Pick a preset or enter any `provider/model` string (see [Models and providers](#models-and-providers)) |
+| Execution model | Model that runs the analysis in the notebook. "Same as hypothesis model" by default; needs an Anthropic-compatible endpoint (`anthropic/`, `bedrock/` Claude, `ollama/`) |
+| Endpoints and extra models | Optional base URLs for the hypothesis and execution models, and the DeepResearch model |
 
 ### GUI Interactive Screen
 
@@ -86,7 +170,10 @@ python run_cellvoyager.py --h5ad-path PATH_TO_H5AD_DATASET \
 | `--paper-path` | Path to a `.txt` file containing a summary of the paper / biological context |
 | `--analysis-name` | Name for the analysis output directory |
 | `--execution-mode` | `claude` (default) or `legacy` |
-| `--model-name` | LLM for hypothesis generation (default: `claude-sonnet-4-6`) |
+| `--model-name` | Hypothesis-generation model as `provider/model` (default: `anthropic/claude-sonnet-5-5`) |
+| `--execution-model` | Execution model (default: the hypothesis model when it qualifies) |
+| `--base-url`, `--execution-base-url` | Endpoint overrides for the hypothesis and execution models |
+| `--research-model`, `--utility-model` | Models for DeepResearch and for GUI summaries/chat |
 | `--num-analyses` | Number of analyses to run (default: 1) |
 | `--max-iterations` | Max iterations per analysis (default: 8) |
 | `--interactive` | Pause after each step so you can edit the notebook in Jupyter |

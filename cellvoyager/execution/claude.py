@@ -404,9 +404,12 @@ REGISTRY = SessionRegistry()
 # -----------------------------------------------------------------------------
 
 def run_mcp_server() -> None:
-    from mcp.server.fastmcp import FastMCP
+    try:
+        from mcp.server.mcpserver import MCPServer  # mcp >= 2 (FastMCP was renamed)
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP as MCPServer  # mcp 1.x
 
-    mcp = FastMCP("jupyter")
+    mcp = MCPServer("jupyter")
 
     def _force_gui_pause_if_requested(session: NotebookSession | None) -> tuple[bool, str]:
         """Server-side pause gate: honor GUI Stop even if the agent misses check_user_stop."""
@@ -626,31 +629,17 @@ def run_mcp_server() -> None:
                 "Summarize what the analysis has done so far in exactly 2 short bullet points. "
                 "Just return the 2 bullet points, nothing else.\n\n" + context
             )
-            anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
-            if anthropic_key:
+            utility_model = os.environ.get("CELLVOYAGER_UTILITY_MODEL")
+            if utility_model:
                 try:
-                    import anthropic
-                    client = anthropic.Anthropic(api_key=anthropic_key)
-                    resp = client.messages.create(
-                        model="claude-haiku-4-5-20251001", max_tokens=150,
-                        messages=[{"role": "user", "content": prompt}],
-                    )
-                    if resp.content:
-                        return resp.content[0].text.strip()
-                except Exception:
-                    pass
-            openai_key = os.environ.get("OPENAI_API_KEY")
-            if openai_key:
-                try:
-                    from openai import OpenAI
-                    client = OpenAI(api_key=openai_key)
-                    resp = client.chat.completions.create(
-                        model="gpt-4o-mini", max_tokens=150,
-                        messages=[{"role": "user", "content": prompt}],
-                    )
-                    return (resp.choices[0].message.content or "").strip()
-                except Exception:
-                    pass
+                    from cellvoyager.llm import get_client
+
+                    llm = get_client(utility_model, base_url=os.environ.get("CELLVOYAGER_UTILITY_BASE_URL") or None)
+                    summary = llm.complete(prompt)
+                    if summary:
+                        return summary
+                except Exception as e:
+                    print(f"[cellvoyager] progress summary failed: {e}", file=sys.stderr)
             return "No steps completed yet."
 
         @mcp.tool()
@@ -861,8 +850,20 @@ class CellVoyagerClaudeRunner:
         analysis_name: str = "cellvoyager",
         interactive_mode: bool = False,
         intervene_every: int = 1,
-        execution_model: str | None = None,
+        execution_model: "str | ModelSpec | None" = None,
+        execution_base_url: str | None = None,
+        utility_model: "str | ModelSpec | None" = None,
     ):
+        """
+        Args:
+            execution_model: Model spec for the agent: anthropic/<model> (Claude API or an
+                Anthropic-compatible server), bedrock/<Claude model ID>, or ollama/<model>.
+                Defaults to DEFAULT_MODEL.
+            execution_base_url: Optional endpoint override for execution_model.
+            utility_model: Model for the short progress summaries shown in the GUI.
+                Defaults to execution_model.
+            anthropic_api_key: Optional explicit key; otherwise the environment is used.
+        """
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -877,13 +878,48 @@ class CellVoyagerClaudeRunner:
         self.interactive_mode = interactive_mode
         self.intervene_every = max(1, int(intervene_every))
 
-        self.anthropic_api_key = anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
-        if not self.anthropic_api_key:
-            raise ValueError("ANTHROPIC_API_KEY is required")
-        self.execution_model = execution_model or None
+        from cellvoyager.llm import DEFAULT_MODEL, parse_model_spec
+        from cellvoyager.llm.claude_code import claude_code_settings
+
+        self.execution_spec = parse_model_spec(execution_model or DEFAULT_MODEL, execution_base_url)
+        self.utility_spec = parse_model_spec(utility_model) if utility_model else self.execution_spec
+        # Raises LLMConfigError early if the spec can't drive the agent (e.g. an OpenAI-only model).
+        self._agent_env, self.execution_model = claude_code_settings(self.execution_spec, anthropic_api_key)
 
     def _server_command(self) -> list[str]:
         return [sys.executable, str(Path(__file__).resolve()), "mcp-server"]
+
+    def _mcp_env(self, interactive: bool, gui: bool) -> dict[str, str]:
+        env = {
+            "CELLVOYAGER_UTILITY_MODEL": self.utility_spec.id,
+            "CELLVOYAGER_UTILITY_BASE_URL": self.utility_spec.base_url or "",
+        }
+        if interactive:
+            env["CELLVOYAGER_INTERACTIVE_MODE"] = "1"
+            env["CELLVOYAGER_INTERACTIVE_OUTPUT_DIR"] = str(self.output_dir)
+            env["CELLVOYAGER_INTERVENE_EVERY"] = str(self.intervene_every)
+            if gui:
+                env["CELLVOYAGER_GUI_INTERACTIVE"] = "1"
+        return env
+
+    def _agent_options(self, mcp_config: dict, allowed_tools: list[str]):
+        from claude_agent_sdk import ClaudeAgentOptions
+
+        # Don't let the user's own Claude Code settings (env overrides, hooks, plugins) change
+        # which endpoint or model the agent uses. Opt in with e.g.
+        # CELLVOYAGER_CLAUDE_SETTING_SOURCES=user,project
+        sources = os.environ.get("CELLVOYAGER_CLAUDE_SETTING_SOURCES", "")
+        return ClaudeAgentOptions(
+            mcp_servers={"jupyter": mcp_config},
+            cwd=str(self.output_dir),
+            permission_mode="bypassPermissions",
+            allowed_tools=allowed_tools,
+            include_partial_messages=True,
+            max_turns=self.max_turns,
+            model=self.execution_model,
+            env=self._agent_env,
+            setting_sources=[s.strip() for s in sources.split(",") if s.strip()],
+        )
 
     def _write_initial_notebook(self, analysis: dict[str, Any], analysis_idx: int) -> Path:
         nb = new_notebook()
@@ -1157,22 +1193,18 @@ coding guidelines: {self.coding_guidelines[:3000]}{feedback_section}
         """
         Returns the notebook path.
         """
-        from claude_agent_sdk import query, ClaudeAgentOptions
+        from claude_agent_sdk import query
         notebook_path = self._write_initial_notebook(analysis, analysis_idx)
         prompt = self._build_prompt(analysis, notebook_path)
 
         self.logger.log("analysis_start", f"analysis_idx={analysis_idx} notebook={notebook_path}")
+        self.logger.log("model", self.execution_spec.id)
         self.logger.log("prompt", prompt)
 
-        os.environ["ANTHROPIC_API_KEY"] = self.anthropic_api_key
-
-        mcp_env = {}
-        if self.interactive_mode:
-            mcp_env["CELLVOYAGER_INTERACTIVE_MODE"] = "1"
-            mcp_env["CELLVOYAGER_INTERACTIVE_OUTPUT_DIR"] = str(self.output_dir)
-            mcp_env["CELLVOYAGER_INTERVENE_EVERY"] = str(self.intervene_every)
-            if os.environ.get("CELLVOYAGER_GUI_INTERACTIVE") == "1":
-                mcp_env["CELLVOYAGER_GUI_INTERACTIVE"] = "1"
+        mcp_env = self._mcp_env(
+            interactive=self.interactive_mode,
+            gui=os.environ.get("CELLVOYAGER_GUI_INTERACTIVE") == "1",
+        )
         mcp_config = {
             "command": self._server_command()[0],
             "args": self._server_command()[1:],
@@ -1194,15 +1226,7 @@ coding guidelines: {self.coding_guidelines[:3000]}{feedback_section}
         if self.interactive_mode:
             allowed_tools.append("mcp__jupyter__pause_for_user_review")
 
-        options = ClaudeAgentOptions(
-            mcp_servers={"jupyter": mcp_config},
-            cwd=str(self.output_dir),
-            permission_mode="bypassPermissions",
-            allowed_tools=allowed_tools,
-            include_partial_messages=True,
-            max_turns=self.max_turns,
-            **({"model": self.execution_model} if self.execution_model else {}),
-        )
+        options = self._agent_options(mcp_config, allowed_tools)
 
         interactive_watcher = None
         if self.interactive_mode and os.environ.get("CELLVOYAGER_GUI_INTERACTIVE") != "1":
@@ -1281,9 +1305,9 @@ class ClaudeJupyterExecutor(CellVoyagerClaudeRunner):
     """
 
     def __init__(self, *, logger, output_dir, h5ad_path, adata_summary, paper_summary,
-                 coding_guidelines, analysis_name, anthropic_api_key,
+                 coding_guidelines, analysis_name, anthropic_api_key=None,
                  max_iterations=8, max_turns=60, interactive_mode=False, intervene_every=1,
-                 execution_model=None, **kwargs):
+                 execution_model=None, execution_base_url=None, utility_model=None, **kwargs):
         log_file = getattr(logger, "log_file", str(Path(output_dir) / "claude_execution.log"))
         super().__init__(
             output_dir=output_dir,
@@ -1299,6 +1323,8 @@ class ClaudeJupyterExecutor(CellVoyagerClaudeRunner):
             interactive_mode=interactive_mode,
             intervene_every=intervene_every,
             execution_model=execution_model,
+            execution_base_url=execution_base_url,
+            utility_model=utility_model,
         )
 
     def execute_idea(self, analysis: dict[str, Any], past_analyses: str = "",
@@ -1329,22 +1355,16 @@ class ClaudeJupyterExecutor(CellVoyagerClaudeRunner):
 
     def resume_from_notebook(self, notebook_path: str, analysis_idx: int = 0, user_feedback: str | None = None, extend: bool = False) -> None:
         """Resume a completed analysis: restore kernel state by executing cells, then pause or extend."""
-        from claude_agent_sdk import query, ClaudeAgentOptions
+        from claude_agent_sdk import query
         nb_path = Path(notebook_path).resolve()
         prompt = self._build_resume_prompt(nb_path, user_feedback=user_feedback, extend=extend)
 
         print("Agent running (streaming output below)...", flush=True)
         self.logger.log("resume_start", str(nb_path))
+        self.logger.log("model", self.execution_spec.id)
         self.logger.log("prompt", prompt)
 
-        os.environ["ANTHROPIC_API_KEY"] = self.anthropic_api_key
-
-        mcp_env = {
-            "CELLVOYAGER_INTERACTIVE_MODE": "1",
-            "CELLVOYAGER_INTERACTIVE_OUTPUT_DIR": str(self.output_dir),
-            "CELLVOYAGER_GUI_INTERACTIVE": "1",
-            "CELLVOYAGER_INTERVENE_EVERY": str(self.intervene_every),
-        }
+        mcp_env = self._mcp_env(interactive=True, gui=True)
         mcp_config = {
             "command": self._server_command()[0],
             "args": self._server_command()[1:],
@@ -1365,15 +1385,7 @@ class ClaudeJupyterExecutor(CellVoyagerClaudeRunner):
             "mcp__jupyter__pause_for_user_review",
         ]
 
-        options = ClaudeAgentOptions(
-            mcp_servers={"jupyter": mcp_config},
-            cwd=str(self.output_dir),
-            permission_mode="bypassPermissions",
-            allowed_tools=allowed_tools,
-            include_partial_messages=True,
-            max_turns=self.max_turns,
-            **({"model": self.execution_model} if self.execution_model else {}),
-        )
+        options = self._agent_options(mcp_config, allowed_tools)
 
         async def _run() -> None:
             async def prompt_gen():
@@ -1387,6 +1399,8 @@ class ClaudeJupyterExecutor(CellVoyagerClaudeRunner):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "mcp-server":
+        # Run as a script by Claude Code from the output dir: make `import cellvoyager` work.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
         run_mcp_server()
     else:
         print(
