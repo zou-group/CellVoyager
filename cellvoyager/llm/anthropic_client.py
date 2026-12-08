@@ -31,9 +31,13 @@ class AnthropicClient(LLMClient):
         self._anthropic = anthropic
         timeout = float(os.environ.get("CELLVOYAGER_LLM_TIMEOUT", "600"))
         if spec.provider == "bedrock":
+            # No explicit credentials or profile: the SDK then follows the standard AWS chain, the
+            # same order as boto3 (Converse) uses: AWS_BEARER_TOKEN_BEDROCK, then env access keys
+            # (with AWS_SESSION_TOKEN), then AWS_PROFILE / SSO / credentials file / instance roles.
+            # Passing aws_profile would instead override env keys and API keys. Refreshable
+            # credentials (SSO, assumed roles) are re-read on each request, so long runs keep working.
             self.client = anthropic.AnthropicBedrockMantle(
                 aws_region=aws_region(),
-                aws_profile=os.environ.get("AWS_PROFILE") or None,
                 base_url=spec.base_url,
                 timeout=timeout,
                 max_retries=3,

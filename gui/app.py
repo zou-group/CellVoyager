@@ -23,7 +23,7 @@ import streamlit as st
 
 import gui.common as g
 from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
-from cellvoyager.llm.spec import ollama_host, resolve_execution_spec, resolve_research_spec
+from cellvoyager.llm.spec import describe_aws_auth, ollama_host, resolve_execution_spec, resolve_research_spec
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -50,7 +50,7 @@ def _validate_models(model, base_url, execution_model, execution_base_url, deepr
     except LLMConfigError as e:
         return [str(e)], []
     for role, spec in roles:
-        problem = check_credentials(spec)
+        problem = check_credentials(spec, verify=True)
         if problem is None and spec.provider == "ollama":
             import urllib.request
 
@@ -62,6 +62,8 @@ def _validate_models(model, base_url, execution_model, execution_base_url, deepr
             problems.append(f"{role} model: {problem}")
         else:
             labels.append(f"{role}: {describe(spec)}")
+    if not problems and any(spec.provider == "bedrock" for _, spec in roles):
+        labels.append(f"AWS credentials: {describe_aws_auth()}")
     return problems, labels
 
 

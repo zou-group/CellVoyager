@@ -56,6 +56,17 @@ def claude_code_settings(spec: ModelSpec, anthropic_api_key: str | None = None) 
         region = aws_region()
         if region:
             env["AWS_REGION"] = region
+        # Credentials are inherited from this process (env keys incl. AWS_SESSION_TOKEN,
+        # AWS_PROFILE, AWS_BEARER_TOKEN_BEDROCK, ...). When env access keys and AWS_PROFILE are
+        # both set, boto3 uses the keys but the JavaScript SDK in Claude Code prefers the profile;
+        # hide the profile from the agent so every path uses the same credentials.
+        if (
+            os.environ.get("AWS_ACCESS_KEY_ID")
+            and os.environ.get("AWS_SECRET_ACCESS_KEY")
+            and os.environ.get("AWS_PROFILE")
+            and not os.environ.get("AWS_BEARER_TOKEN_BEDROCK")
+        ):
+            env["AWS_PROFILE"] = ""
         if spec.base_url:
             key = "ANTHROPIC_BEDROCK_MANTLE_BASE_URL" if spec.bedrock_endpoint == "mantle" else "ANTHROPIC_BEDROCK_BASE_URL"
             env[key] = spec.base_url

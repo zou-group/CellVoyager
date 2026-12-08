@@ -268,6 +268,30 @@ def resolve_research_spec(research_model: "str | ModelSpec | None", hypothesis_s
     return None
 
 
+# ----- AWS credentials ---------------------------------------------------------------------
+#
+# Every Bedrock path (boto3 Converse, the Anthropic SDK's Mantle client, and the Claude Code
+# execution agent) uses the standard AWS credential chain, in this order:
+#   1. AWS_BEARER_TOKEN_BEDROCK (a Bedrock API key)
+#   2. AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (+ AWS_SESSION_TOKEN for temporary keys)
+#   3. AWS_PROFILE (or the default profile): SSO, access keys or temporary keys in
+#      ~/.aws/credentials, assume-role, credential_process
+#   4. Container / EC2 instance roles
+# Region: AWS_REGION, then AWS_DEFAULT_REGION, then the profile's region.
+
+_AWS_METHOD_LABELS = {
+    "env": "access keys from environment variables",
+    "shared-credentials-file": "access keys in the shared credentials file",
+    "config-file": "access keys in the AWS config file",
+    "sso": "IAM Identity Center (SSO)",
+    "assume-role": "assumed role",
+    "assume-role-with-web-identity": "web identity role",
+    "custom-process": "credential_process",
+    "iam-role": "EC2 instance role",
+    "container-role": "container role",
+}
+
+
 def aws_region() -> str | None:
     region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
     if region:
@@ -280,10 +304,94 @@ def aws_region() -> str | None:
         return None
 
 
-def check_credentials(spec: ModelSpec) -> str | None:
+def describe_aws_auth() -> str:
+    """Which AWS credentials Bedrock calls will use, e.g. 'IAM Identity Center (SSO), profile x'.
+    Local only: no network calls."""
+    if os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+        return "Bedrock API key (AWS_BEARER_TOKEN_BEDROCK)"
+    try:
+        import boto3
+
+        session = boto3.session.Session()
+        creds = session.get_credentials()
+    except Exception as e:
+        return f"unresolved ({e})"
+    if creds is None:
+        return "none found"
+    method = getattr(creds, "method", "") or ""
+    label = _AWS_METHOD_LABELS.get(method, method or "unknown source")
+    if method in ("env", "shared-credentials-file", "config-file") and getattr(creds, "token", None):
+        label = label.replace("access keys", "temporary session keys")
+    if method not in ("env", "iam-role", "container-role"):
+        label += f", profile '{session.profile_name}'"
+    return label
+
+
+def _sts_client(session, region):
+    from botocore.config import Config
+
+    return session.client(
+        "sts", region_name=region, config=Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 1})
+    )
+
+
+def _check_aws(spec: ModelSpec, verify: bool) -> str | None:
+    try:
+        import boto3
+        from botocore import exceptions as bexc
+    except ImportError:
+        return f"{spec.id}: boto3 is not installed (pip install boto3)"
+    try:
+        session = boto3.session.Session()
+    except bexc.ProfileNotFound as e:
+        return f"{spec.id}: {e} (check AWS_PROFILE)"
+    region = aws_region()
+    if not region:
+        return f"{spec.id}: no AWS region (set AWS_REGION or a region in your AWS profile)"
+    if os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
+        return None  # API keys only work against Bedrock itself, so there's nothing to pre-verify
+    profile = session.profile_name
+    login_hint = f"run `aws sso login --profile {profile}`" if profile != "default" else "run `aws sso login`"
+    try:
+        creds = session.get_credentials()
+    except Exception as e:
+        return f"{spec.id}: AWS credentials error: {e}"
+    if creds is None:
+        hint = f" for profile '{profile}'" if os.environ.get("AWS_PROFILE") else (
+            " (set AWS_PROFILE, set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, run `aws sso login`, "
+            "or set AWS_BEARER_TOKEN_BEDROCK)"
+        )
+        return f"{spec.id}: no AWS credentials found{hint}"
+    if not verify:
+        return None
+
+    source = describe_aws_auth()
+    try:
+        _sts_client(session, region).get_caller_identity()
+    except (bexc.UnauthorizedSSOTokenError, bexc.SSOTokenLoadError, bexc.TokenRetrievalError) as e:
+        return f"{spec.id}: the AWS SSO login has expired or is missing ({e}); {login_hint}"
+    except bexc.ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        if code in ("ExpiredToken", "ExpiredTokenException", "RequestExpired"):
+            return f"{spec.id}: the AWS credentials have expired ({source}); refresh them"
+        if code in ("InvalidClientTokenId", "SignatureDoesNotMatch", "UnrecognizedClientException"):
+            return f"{spec.id}: AWS rejected the credentials ({source}, {code}); check or replace them"
+        return f"{spec.id}: AWS credentials check failed ({source}): {e}"
+    except bexc.NoCredentialsError:
+        return f"{spec.id}: no AWS credentials found"
+    except (bexc.EndpointConnectionError, bexc.ConnectTimeoutError, bexc.ReadTimeoutError):
+        return None  # offline or STS unreachable: don't block the run on the check itself
+    except bexc.BotoCoreError as e:
+        return f"{spec.id}: AWS credentials error ({source}): {e}"
+    return None
+
+
+def check_credentials(spec: ModelSpec, verify: bool = False) -> str | None:
     """Return a human-readable problem with the spec's credentials, or None if it looks usable.
 
-    This only checks that credentials are present; it does not call the provider.
+    By default this only checks that credentials are present. With verify=True, AWS credentials
+    are also checked with a free STS GetCallerIdentity call, which catches expired SSO logins
+    and expired or revoked keys before a run starts.
     """
     p = spec.provider
     try:
@@ -312,21 +420,5 @@ def check_credentials(spec: ModelSpec) -> str | None:
     if p in ("ollama", "openai-compatible"):
         return None if url else f"{spec.id}: no server URL"
     if p == "bedrock":
-        try:
-            import boto3
-        except ImportError:
-            return f"{spec.id}: boto3 is not installed (pip install boto3)"
-        if not aws_region():
-            return f"{spec.id}: no AWS region (set AWS_REGION or a region in your AWS profile)"
-        if os.environ.get("AWS_BEARER_TOKEN_BEDROCK"):
-            return None
-        try:
-            creds = boto3.session.Session().get_credentials()
-        except Exception as e:  # e.g. profile not found
-            return f"{spec.id}: AWS credentials error: {e}"
-        if creds is None:
-            profile = os.environ.get("AWS_PROFILE")
-            hint = f" (profile '{profile}')" if profile else " (set AWS_PROFILE, run `aws sso login`, or set AWS_BEARER_TOKEN_BEDROCK)"
-            return f"{spec.id}: no AWS credentials found{hint}"
-        return None
+        return _check_aws(spec, verify)
     return f"Unknown provider '{p}'"

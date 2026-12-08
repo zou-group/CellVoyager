@@ -7,7 +7,7 @@ import argparse
 from pathlib import Path
 from dotenv import load_dotenv
 from cellvoyager.llm import DEFAULT_MODEL, LLMConfigError, check_credentials, describe, parse_model_spec
-from cellvoyager.llm.spec import resolve_execution_spec, resolve_research_spec
+from cellvoyager.llm.spec import describe_aws_auth, resolve_execution_spec, resolve_research_spec
 
 load_dotenv()
 
@@ -46,7 +46,7 @@ def _check_models(args, cfg=None) -> int:
     for role, spec in roles.items():
         if role == "execution" and spec.provider == "anthropic" and args.anthropic_api_key:
             continue
-        problem = check_credentials(spec)
+        problem = check_credentials(spec, verify=True)
         if problem:
             problems.append(f"{role} model: {problem}")
     if problems:
@@ -55,6 +55,8 @@ def _check_models(args, cfg=None) -> int:
         return 1
     for role, spec in roles.items():
         print(f"   {role.capitalize()} model: {describe(spec)}")
+    if any(spec.provider == "bedrock" for spec in roles.values()):
+        print(f"   AWS credentials: {describe_aws_auth()}")
     return 0
 
 

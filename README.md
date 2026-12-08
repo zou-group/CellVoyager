@@ -47,6 +47,23 @@ CellVoyager uses a model for several roles. Each one is set with a `provider/mod
 
 Bare names still work: `claude-*` means `anthropic/`, `gpt-*` and `o*` mean `openai/`, `kimi-*` means `moonshot/`, and Bedrock model IDs mean `bedrock/`.
 
+### AWS credentials for Bedrock
+
+Bedrock calls use the standard AWS credential chain, so any of these work (set them in your shell or in `.env`):
+
+| Method | How |
+|---|---|
+| Bedrock API key | `AWS_BEARER_TOKEN_BEDROCK=...` |
+| Access keys in environment variables | `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, plus `AWS_SESSION_TOKEN` for temporary session keys |
+| SSO (IAM Identity Center) profile | `aws sso login --profile NAME`, then `AWS_PROFILE=NAME` |
+| Profile with keys in `~/.aws/credentials` | `AWS_PROFILE=NAME`; long-term keys, or temporary keys with `aws_session_token` |
+| Other profiles | assume-role (`role_arn` / `source_profile`) and `credential_process` profiles, via `AWS_PROFILE=NAME` |
+| No configuration | the `default` profile, or a container or EC2 instance role |
+
+If more than one is set, the first match in the table wins: an API key beats environment keys, and environment keys beat `AWS_PROFILE`. This order is the same for all three Bedrock paths: the Converse API, the Mantle endpoint, and the execution agent. The region comes from `AWS_REGION`, then `AWS_DEFAULT_REGION`, then the profile's `region`. `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE` are honored.
+
+Before a run starts, CellVoyager prints which credentials it will use and checks them with a free STS `GetCallerIdentity` call. An expired SSO login, expired temporary keys, revoked keys or a missing profile are reported with the fix instead of failing mid-run. API keys can only be used against Bedrock itself, so they are checked by the first model call. SSO and assumed-role credentials are refreshed automatically during long runs. Temporary keys in environment variables or `~/.aws/credentials` can't be refreshed, so make sure they outlast the run.
+
 The execution agent (the default `claude` execution mode) runs on the Claude Agent SDK, so it needs an endpoint that speaks the Anthropic Messages API: `anthropic/...` (including an Anthropic-compatible server via `--execution-base-url`), `bedrock/<Claude model ID>`, or `ollama/<model>` (Ollama 0.14 or later). For models that only speak the OpenAI API, use `--execution-mode legacy`, which works with every provider. Its plot interpretation step sends images to the execution model; with a text-only model such as Amazon Ergo it interprets the text output instead.
 
 The DeepResearch step uses the provider's built-in web search tool, so it needs the OpenAI or Anthropic API. On other providers it is skipped with a warning.
